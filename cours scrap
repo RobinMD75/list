@@ -1,0 +1,180 @@
+Cours : scraper un site statique avec Python
+
+Je m'appuie sur ce qu'on a fait avec la page French Tech, y compris les erreurs rencontrées, qui sont les plus instructives.
+
+0. Avant de coder : est-ce permis et nécessaire ?
+Cherche une source officielle d'abord: API, export CSV, open data (data.gouv.fr, par exemple), flux RSS. C'est plus stable et plus propre qu'un scraper.
+Lis les CGU et /robots.txt du site (https://site.com/robots.txt). Il indique ce que le propriétaire demande de ne pas crawler.
+Vérifie la licence: ici, Etalab 2.0 (réutilisation libre avec mention de la source). Sur beaucoup de sites commerciaux, la réutilisation est interdite.
+Données personnelles: scraper des noms, emails ou profils de personnes relève du RGPD. Les données d'entreprises sont beaucoup moins sensibles.
+1. Diagnostiquer le type de site
+
+C'est l'étape qui décide de tout.
+
+Test	Résultat	Conséquence
+view-source:URL (clic droit → « Afficher le code source ») contient les données	Site statique / rendu serveur	requests + BeautifulSoup
+Les données n'apparaissent qu'avec F12, pas dans le code source	Contenu généré en JavaScript	Cherche l'API (étape suivante) ou Playwright
+F12 → onglet Network → filtre Fetch/XHR montre du JSON	Le site appelle une API interne	Appelle directement cette API, c'est le cas idéal
+
+Test rapide en code :
+
+python
+html = requests.get(URL, timeout=30).text
+print(len(html), "Voodoo" in html)   # un nom que tu vois sur la page, en fin de liste
+
+Si le nom est absent alors qu'il s'affiche dans ton navigateur, le contenu est généré en JavaScript.
+
+Piège rencontré: l'ancre #toc-lauréats-2026 n'est jamais envoyée au serveur. Tout ce qui suit un # dans une URL est ignoré par requests.
+
+2. Télécharger la page proprement
+python
+import requests
+
+headers = {"User-Agent": "Mozilla/5.0 (projet perso; contact: toi@exemple.fr)"}
+r = requests.get(URL, headers=headers, timeout=30)
+r.raise_for_status()          # lève une erreur si 403/404/500
+html = r.text
+
+À retenir :
+
+timeout toujours, sinon ton script peut se bloquer indéfiniment.
+raise_for_status(): sans lui, une page d'erreur est parsée comme si c'était la bonne.
+User-Agent explicite. Un contact dans le User-Agent est une bonne pratique.
+Plusieurs pages: ajoute time.sleep(1) entre les requêtes et ne dépasse pas quelques requêtes par seconde.
+Encodage: si tu vois des Ã©, force r.encoding = "utf-8".
+3. Lire le HTML : repérer le motif répétitif
+
+Dans F12, clic droit sur un élément → Inspecter. Tu cherches ce qui se répète à l'identique pour chaque entrée. Sur notre page, il y avait deux motifs complètement différents pour les mêmes entreprises :
+
+Motif A (logos), simple et propre
+
+html
+<a class="laureat-item" href="https://www.akeneo.com/fr/"> ... Agryco ... </a>
+
+→ soup.select("a.laureat-item")
+
+Motif B (descriptions), contexte + contenu
+
+html
+<h3 class="fr-accordion__title"><button>AgriTech – FoodTech</button></h3>
+<div class="fr-collapse">
+  <p><strong>Agryco (FT 120)</strong><br>Aide les agriculteurs…</p>
+</div>
+
+→ on parcourt chaque h3, puis on lit les <p> de son div frère.
+
+Sélecteurs CSS utiles (soup.select)
+Sélecteur	Signification
+a.laureat-item	balise a avec la classe laureat-item
+div.card > h2	h2 enfant direct d'un div.card
+a[href^='http']	liens dont l'URL commence par http
+table tr td:nth-of-type(2)	2e cellule de chaque ligne
+
+Règle de robustesse: privilégie les classes porteuses de sens (laureat-item) plutôt que les classes de mise en page (col-lg-4, mt-3) ou les identifiants générés (accordion-800782510-0), qui changent d'une version à l'autre.
+
+4. Extraire : trois techniques à connaître
+
+a) Attribut ou texte d'un élément
+
+python
+a.get_text(" ", strip=True)   # texte, espaces propres
+a.get("href")                 # attribut
+
+b) Récupérer un contexte situé avant l'élément (le secteur, le programme)
+Deux approches, selon la structure :
+
+Remonter: a.find_previous(string=re.compile("Les lauréats du")) (utilisé pour Next40 / FT120).
+Boucler sur le contexte: parcourir chaque h3, puis lire son contenu. Plus lisible quand la structure est en blocs.
+
+c) Texte « nu » entre deux balises (la description après <br>)
+
+python
+for sib in strong.next_siblings:
+    if getattr(sib, "name", None) in ("strong", "p"):
+        break                      # on s'arrête au bloc suivant
+    ...
+
+Le texte situé directement dans un parent, sans balise propre, n'est pas un élément mais un nœud texte. On l'atteint avec next_siblings, pas avec select.
+
+d) Regex pour découper une chaîne : ^(.+?)\s*\((Next40|FT\s*120)\)\s*$ sépare « Agryco (FT 120) » en nom et programme.
+
+5. Valider : l'étape qu'on oublie
+
+C'est ce qui t'a évité de livrer 50 lignes sans le savoir. À chaque scraper, compte ce que tu devrais obtenir :
+
+python
+print(len(df))                          # attendu : 120
+print(df["programme"].value_counts())   # attendu : 40 / 80
+print(df.isna().sum())                  # champs vides
+for ... : print("non reconnu :", txt)   # ne jamais ignorer silencieusement
+
+Une astuce de diagnostic quand le compte est faux : compte les occurrences brutes dans le HTML.
+
+python
+len(re.findall(r"\((?:Next40|FT\s*120)\)", html))
+
+Si le HTML en contient 120 et ton parsing 50, le problème vient de ton sélecteur, pas du site.
+
+6. Nettoyer et joindre plusieurs sources
+
+Quand une même entité apparaît dans deux sections avec des orthographes différentes (« BackMarket » / « Back Market »), crée une clé normalisée :
+
+python
+def norm(s):
+    return re.sub(r"[^a-z0-9]", "", s.lower())
+
+puis merge(..., on="key", how="left") et affiche les lignes non appariées (isna()) pour les corriger avec un dictionnaire d'alias.
+
+Autres nettoyages courants :
+
+\xa0 (espace insécable) → .replace("\xa0", " ")
+Entités HTML (&rsquo;): BeautifulSoup les décode déjà.
+Doublons → drop_duplicates()
+Apostrophes typographiques (’) vs droites (') → normaliser.
+7. Exporter
+python
+df.to_csv("resultat.csv", index=False, encoding="utf-8-sig")
+
+utf-8-sig évite que les accents s'affichent mal à l'ouverture dans Excel.
+
+Les pièges, résumés
+Contenu JS: la donnée n'est pas dans le HTML → cherche l'API (Network/XHR) avant de sortir Selenium.
+Plusieurs balisages pour la même donnée: une page peut afficher les mêmes éléments de deux façons. Choisis la plus simple (ici, les logos) et complète avec l'autre.
+Contenu masqué mais présent: les accordéons, onglets et « voir plus » sont souvent déjà dans le HTML, seulement cachés en CSS. Ne conclus pas que c'est du JS avant d'avoir vérifié.
+Pagination / « voir plus »: repère le paramètre d'URL (?page=2) ou l'appel XHR correspondant, et boucle dessus.
+Sélecteurs fragiles: les identifiants générés (accordion-800782510-0) et les classes de mise en page cassent à la première refonte.
+Échecs silencieux: un if not m: continue sans message cache des lignes perdues. Affiche toujours ce que tu écartes.
+Pas de validation du compte: toujours comparer à un nombre attendu.
+Blocages (403, captcha): ralentis, vérifie que tu es dans ton droit, et n'essaie pas de contourner les protections. Si un site bloque explicitement, c'est un signal à respecter.
+Le site change: ton scraper est valable à une date donnée. Garde le HTML brut en cache (open("page.html","w").write(html)) pour développer sans re-télécharger et pour comprendre une panne.
+Gabarit réutilisable
+python
+import re, time, requests, pandas as pd
+from bs4 import BeautifulSoup
+
+URL = "..."
+HEADERS = {"User-Agent": "Mozilla/5.0 (contact: toi@exemple.fr)"}
+
+def fetch(url):
+    r = requests.get(url, headers=HEADERS, timeout=30)
+    r.raise_for_status()
+    time.sleep(1)
+    return BeautifulSoup(r.text, "html.parser")
+
+def parse(soup):
+    rows = []
+    for item in soup.select("SELECTEUR_DU_MOTIF_REPETITIF"):
+        rows.append({
+            "nom": item.get_text(" ", strip=True),
+            "lien": item.get("href"),
+        })
+    return rows
+
+df = pd.DataFrame(parse(fetch(URL))).drop_duplicates()
+print(len(df)); print(df.isna().sum())      # validation
+df.to_csv("out.csv", index=False, encoding="utf-8-sig")
+Exercice pour t'entraîner
+
+Choisis une page avec une liste simple (un annuaire d'entreprises open data, une page de résultats sportifs, un classement Wikipédia). Applique dans l'ordre : diagnostic (statique ou JS ?), repérage du motif, extraction, validation du compte, export. Commence par Wikipédia: ses tableaux sont statiques, bien structurés, et pd.read_html(url) te fait déjà gagner du temps.
+
+Si tu veux, je peux mettre ce cours dans un document que tu pourras garder et partager, ou te donner la version « site avec JavaScript » (API cachée dans l'onglet Network, puis Playwright en dernier recours).
