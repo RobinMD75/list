@@ -1,0 +1,41 @@
+def norm(s):
+    return re.sub(r"[^a-z0-9]", "", s.lower())
+
+pat = re.compile(r"^(.+?)\s*\((Next40|FT\s*120)\)\s*$")
+
+rows = []
+for h3 in soup.select("h3.fr-accordion__title"):
+    secteur = h3.get_text(" ", strip=True)
+    panel = h3.find_next_sibling("div", class_="fr-collapse")
+    if not panel:
+        continue
+    for strong in panel.find_all("strong"):
+        txt = strong.get_text(" ", strip=True).replace("\xa0", " ")
+        m = pat.match(txt)
+        if not m:
+            print("non reconnu :", txt, "|", secteur)  # à vérifier à la main
+            continue
+        # description = texte qui suit le <strong> jusqu'au prochain <strong>/<p>
+        desc_parts = []
+        for sib in strong.next_siblings:
+            if getattr(sib, "name", None) in ("strong", "p"):
+                break
+            if getattr(sib, "name", None) == "br":
+                continue
+            desc_parts.append(sib.get_text(" ", strip=True) if hasattr(sib, "get_text") else str(sib).strip())
+        rows.append({
+            "key": norm(m.group(1)),
+            "secteur": secteur,
+            "description": " ".join(p for p in desc_parts if p),
+        })
+
+df_desc = pd.DataFrame(rows)
+print(len(df_desc))  # attendu : 120
+
+df["key"] = df["entreprise"].map(norm)
+final = df.merge(df_desc, on="key", how="left")
+
+print(final["secteur"].isna().sum(), "lignes sans secteur")
+print(final[final["secteur"].isna()][["entreprise"]])
+
+final.drop(columns="key").to_csv("french_tech_2026_complet.csv", index=False, encoding="utf-8-sig")
